@@ -60,7 +60,14 @@ impl Tracker {
     ) -> anyhow::Result<Status> {
         let time_since_input = TimeDelta::seconds(i64::from(seconds_since_input));
 
-        self.last_input_time = now - time_since_input;
+        // The idle time is truncated to whole seconds, so `now - time_since_input`
+        // moves between polls, sometimes backwards, even with no new input.
+        // aw-server then stores overlapping events instead of extending one.
+        // Keep the previous value unless the difference is too big to be jitter.
+        let input_time = now - time_since_input;
+        if (input_time - self.last_input_time).abs() >= TimeDelta::seconds(2) {
+            self.last_input_time = input_time;
+        }
 
         if self.is_idle
             && u64::from(seconds_since_input) < self.idle_timeout.num_seconds().try_into().unwrap()
@@ -221,6 +228,25 @@ mod tests {
             .get_with_last_input(time.now, time.last_input_ago)
             .unwrap();
         assert!(matches!(status, Status::Active { changed: false, .. }));
+    }
+
+    #[rstest]
+    fn test_last_input_time_is_stable_between_polls() {
+        let input = Utc.with_ymd_and_hms(2021, 3, 1, 13, 30, 0).unwrap();
+        let mut tracker = Tracker::new(input, Duration::seconds(30));
+
+        // Uneven polls: the truncated fraction grows, then wraps around.
+        for since_input_ms in [30_900_i64, 35_950, 40_990, 46_010, 51_040] {
+            let status = tracker
+                .get_with_last_input(
+                    input + Duration::milliseconds(since_input_ms),
+                    u32::try_from(since_input_ms / 1000).unwrap(),
+                )
+                .unwrap();
+            assert!(
+                matches!(status, Status::Idle { last_input_time, .. } if last_input_time == input)
+            );
+        }
     }
 
     struct TimeReactive {
